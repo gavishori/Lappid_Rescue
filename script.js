@@ -4,7 +4,7 @@
 
 import {
   db, auth, appId, initialAuthToken,
-  onAuthStateChanged, signInWithCustomToken,
+  onAuthStateChanged, signInWithCustomToken, signInAnonymously,
   signInWithEmailAndPassword, signOut,
   collection, doc, addDoc, setDoc, getDoc, getDocs, updateDoc, deleteDoc,
   onSnapshot, query, where, writeBatch, serverTimestamp, Timestamp
@@ -2719,6 +2719,8 @@ const handleAuthState = async (user) => {
     if(!logTypesColRef)        logTypesColRef       = collection(db,`${publicDataRoot}/log_types`);
 
     if(!canUseJournal) {
+      // A share link signs in anonymously (for the rules); its read-only view stays as it is.
+      if (SHARE_TOKEN) { firebaseAuthReadyResolve(); return; }
       teardownJournalAccess();
       const fab = safe('mobileAdminFab'); if(fab) fab.style.display='none';
       firebaseAuthReadyResolve();
@@ -2728,6 +2730,8 @@ const handleAuthState = async (user) => {
     // show FAB for admin on mobile
     const fab = safe('mobileAdminFab');
     if(fab && !isSharedLinkView) fab.style.display = '';
+    // Residents' reports are for staff only now: load them again once staff are signed in.
+    if (activeEventId && !isSharedLinkView) subscribeVillageReports();
 
     if(!unsubJournalReports) {
       unsubJournalReports=onSnapshot(reportsColRef,snap=>{
@@ -3916,6 +3920,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       const shareInfo = await verifyShareToken(SHARE_TOKEN);
       if (!shareInfo?.eventId) { document.body.innerHTML='<div style="padding:40px;text-align:center;color:#eef5ff;direction:rtl;font-family:Heebo,sans-serif;font-size:20px">הקישור לא תקף או פג תוקפו.</div>'; return; }
       activeEventId = shareInfo.eventId;
+      // The rules let a share link list its event's reports only after this session records the token.
+      try {
+        if (!auth.currentUser) await signInAnonymously(auth);
+        await setDoc(doc(db, `${publicDataRoot}/share_access`, auth.currentUser.uid), { token: SHARE_TOKEN, at: serverTimestamp() });
+      } catch (e) { console.warn('Share access:', e); }
       sharedViewConfig = {
         type: shareInfo.type || 'map',
         allowedLayers: Array.isArray(shareInfo.allowedLayers) ? shareInfo.allowedLayers.filter(Boolean) : null
