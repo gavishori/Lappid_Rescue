@@ -5,8 +5,11 @@ rules_version = '2';
 // - Staff sign in with email + password (accounts are created in the Firebase console)
 //   and may read and write everything.
 // - Without signing in, only what the public screens need:
-//     residents' report form: read the open event and its form, send / correct their report;
-//     share links (?token=...): read the share, the config, the event and its reports.
+//     residents' report form: read the open event and its form, send a report, and correct it
+//     with its own key (?rkey=...); nobody without a sign-in can list the reports.
+//     share links (?token=...): the page signs in anonymously and records the token in
+//     share_access/{uid}; only then, and only until the share expires, it may list the
+//     reports of that share's event.
 // - Nothing else in the project is reachable.
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -26,6 +29,42 @@ service cloud.firestore {
       ]);
     }
 
+    // An event that is still open (residents report only into an open event).
+    function openEvent(eventId) {
+      return eventId is string
+          && exists(/databases/$(database)/documents/artifacts/default-vs-code-app-id/public/data/events/$(eventId))
+          && get(/databases/$(database)/documents/artifacts/default-vs-code-app-id/public/data/events/$(eventId)).data.locked == false;
+    }
+
+    // A share link opened on this device: the anonymous session recorded a token that has not
+    // expired, and it is for this event.
+    function shareAllows(eventId) {
+      let grant = /databases/$(database)/documents/artifacts/default-vs-code-app-id/public/data/share_access/$(request.auth.uid);
+      return request.auth != null
+          && exists(grant)
+          && exists(/databases/$(database)/documents/artifacts/default-vs-code-app-id/public/data/shares/$(get(grant).data.token))
+          && get(/databases/$(database)/documents/artifacts/default-vs-code-app-id/public/data/shares/$(get(grant).data.token)).data.eventId == eventId
+          && get(/databases/$(database)/documents/artifacts/default-vs-code-app-id/public/data/shares/$(get(grant).data.token)).data.expiresAt > request.time;
+    }
+
+    // Types and sizes of a resident's report.
+    function validResident() {
+      let d = request.resource.data;
+      return d.eventId is string && d.eventId.size() <= 64
+          && (!('formId' in d) || (d.formId is string && d.formId.size() <= 64))
+          && (!('firstName' in d) || (d.firstName is string && d.firstName.size() <= 100))
+          && (!('lastName' in d) || (d.lastName is string && d.lastName.size() <= 100))
+          && (!('city' in d) || (d.city is string && d.city.size() <= 100))
+          && (!('street' in d) || (d.street is string && d.street.size() <= 100))
+          && (!('house' in d) || d.house == null || d.house is number || (d.house is string && d.house.size() <= 20))
+          && (!('souls' in d) || d.souls == null || d.souls is number || (d.souls is string && d.souls.size() <= 10))
+          && (!('note' in d) || (d.note is string && d.note.size() <= 2000))
+          && (!('statuses' in d) || (d.statuses is list && d.statuses.size() <= 20))
+          && (!('lat' in d) || d.lat == null || d.lat is number)
+          && (!('lng' in d) || d.lng == null || d.lng is number)
+          && (!('customAnswers' in d) || (d.customAnswers is map && d.customAnswers.size() <= 50));
+    }
+
     // Staff: everything in the app.
     match /artifacts/default-vs-code-app-id/{rest=**} {
       allow read, write: if staff();
@@ -40,15 +79,27 @@ service cloud.firestore {
       allow read: if true;
       // The report form opens an event when none is open.
       allow create: if request.resource.data.keys().hasOnly(['createdAt', 'locked', 'category'])
-                    && request.resource.data.locked == false;
+                    && request.resource.data.locked == false
+                    && request.resource.data.createdAt == request.time
+                    && request.resource.data.category is string
+                    && request.resource.data.category.size() <= 60;
     }
 
     match /artifacts/default-vs-code-app-id/public/data/reports/{reportId} {
-      allow get: if true;
-      // Public lists only by event (share links and the village map), never the whole journal.
-      allow list: if resource.data.eventId is string;
-      // A resident sends or corrects a report; the map fixes its coordinates.
-      allow create, update: if residentReport();
+      // One report by its id: the resident's own key (?rkey=...). Ids are random, and the list is closed.
+      allow get: if resource.data.eventId is string && 'firstName' in resource.data;
+      // A list only through a share link that is still valid, and only of that share's event.
+      allow list: if shareAllows(resource.data.eventId);
+      // A resident sends a report into an open event...
+      allow create: if residentReport() && validResident()
+                    && request.resource.data.createdAt == request.time
+                    && openEvent(request.resource.data.eventId);
+      // ...and corrects it while the event is open, without moving it to another event.
+      allow update: if residentReport() && validResident()
+                    && 'firstName' in resource.data
+                    && request.resource.data.eventId == resource.data.eventId
+                    && request.resource.data.createdAt == resource.data.createdAt
+                    && openEvent(resource.data.eventId);
     }
 
     match /artifacts/default-vs-code-app-id/public/data/resident_forms/{formId} {
@@ -57,6 +108,17 @@ service cloud.firestore {
 
     match /artifacts/default-vs-code-app-id/public/data/shares/{token} {
       allow get: if true;
+    }
+
+    // A share link records its token for this anonymous session (see shareAllows).
+    match /artifacts/default-vs-code-app-id/public/data/share_access/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow create, update: if request.auth != null && request.auth.uid == uid
+                            && request.resource.data.keys().hasOnly(['token', 'at'])
+                            && request.resource.data.token is string
+                            && request.resource.data.token.size() <= 64
+                            && exists(/databases/$(database)/documents/artifacts/default-vs-code-app-id/public/data/shares/$(request.resource.data.token))
+                            && get(/databases/$(database)/documents/artifacts/default-vs-code-app-id/public/data/shares/$(request.resource.data.token)).data.expiresAt > request.time;
     }
 
     match /artifacts/default-vs-code-app-id/public/data/log_types/{id} {
